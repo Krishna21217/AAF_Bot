@@ -2,6 +2,8 @@ import os
 import json
 import sqlite3
 import asyncio
+import time
+import tempfile
 from aiohttp import web
 
 # Python 3.14 Event Loop Fix
@@ -55,53 +57,85 @@ cached_dialogs = []
 msg_queue = None
 
 def save_local():
-    with open(CONFIG_FILE, "w") as f:
+    directory = os.path.dirname(os.path.abspath(CONFIG_FILE))
+    with tempfile.NamedTemporaryFile("w", dir=directory, delete=False) as f:
         json.dump(data, f, indent=4)
+        temp_path = f.name
+    os.replace(temp_path, CONFIG_FILE)
 
 async def sync_to_cloud():
+    data["updated_at"] = time.time()
     save_local()
     if not USER_CONNECTED:
         return
     try:
         backup_str = f"{BACKUP_TAG}\n`{json.dumps(data)}`"
         async for msg in user_client.iter_messages("me", search=BACKUP_TAG, limit=5):
-            if msg.raw_text.startswith(BACKUP_TAG):
+            if msg.raw_text and msg.raw_text.startswith(BACKUP_TAG):
                 await msg.edit(backup_str)
                 return
         await user_client.send_message("me", backup_str)
     except Exception as e:
         print(f"Cloud Sync Error: {e}")
 
+def parse_cloud_config(raw_text):
+    if not raw_text or not raw_text.startswith(BACKUP_TAG):
+        return None
+    json_text = raw_text[len(BACKUP_TAG):].strip().strip("`").strip()
+    try:
+        config = json.loads(json_text)
+    except json.JSONDecodeError as e:
+        print(f"Invalid Saved Messages config: {e}")
+        return None
+    if not isinstance(config, dict) or not isinstance(config.get("tasks"), dict):
+        print("Invalid Saved Messages config: expected a tasks object")
+        return None
+    return config
+
 async def auto_restore_from_cloud():
     global data, OWNER_ID
+    local_data = None
     if os.path.exists(CONFIG_FILE):
         try:
             with open(CONFIG_FILE, "r") as f:
-                local_data = json.load(f)
-                if local_data.get("tasks"):
-                    data = local_data
-                    if data.get("owner_id"):
-                        OWNER_ID = data["owner_id"]
-                    return
-        except:
-            pass
+                candidate = json.load(f)
+            if isinstance(candidate, dict) and isinstance(candidate.get("tasks"), dict):
+                local_data = candidate
+            else:
+                print("Invalid local config: expected a tasks object")
+        except Exception as e:
+            print(f"Local config load error: {e}")
 
-    if not USER_CONNECTED:
+    cloud_data = None
+    if USER_CONNECTED:
+        print("Checking Saved Messages for Auto-Restore...")
+        try:
+            async for msg in user_client.iter_messages("me", search=BACKUP_TAG, limit=5):
+                candidate = parse_cloud_config(msg.raw_text)
+                if candidate is not None:
+                    cloud_data = candidate
+                    break
+        except Exception as e:
+            print(f"Auto-Restore Check Error: {e}")
+
+    def config_version(config):
+        try:
+            return float(config.get("updated_at", 0))
+        except (TypeError, ValueError):
+            return 0
+
+    local_version = config_version(local_data) if local_data else 0
+    cloud_version = config_version(cloud_data) if cloud_data else 0
+    if cloud_data and cloud_version >= local_version:
+        data = cloud_data
+        print("✅ Config restored from Telegram Saved Messages!")
+    elif local_data:
+        data = local_data
+    else:
         return
 
-    print("Checking Saved Messages for Auto-Restore...")
-    try:
-        async for msg in user_client.iter_messages("me", search=BACKUP_TAG, limit=5):
-            if msg.raw_text and "`" in msg.raw_text:
-                json_part = msg.raw_text.split("`")[1]
-                data = json.loads(json_part)
-                if data.get("owner_id"):
-                    OWNER_ID = data["owner_id"]
-                save_local()
-                print("✅ 100% Data Automatically Restored from Saved Messages!")
-                return
-    except Exception as e:
-        print(f"Auto-Restore Check Error: {e}")
+    OWNER_ID = data.get("owner_id") or OWNER_ID
+    save_local()
 
 # ---------------- ANTI-BAN QUEUE WORKER WITH FLOOD-RETRY ----------------
 async def send_with_retry(func, *args, **kwargs):
@@ -360,42 +394,49 @@ async def callback_handler(event):
                 target_list.remove(chat_id)
             else:
                 target_list.append(chat_id)
-            save_local()
+            await sync_to_cloud()
         text, buttons = get_selection_menu(t_id, mode)
         await event.edit(text, buttons=buttons)
 
 # ---------------- 24/7 WEB SERVER ----------------
 async def web_handle(request):
-    return web.Response(text="Pro Auto-Forwarder Bot is Running 24/7!")
+    return web.Response(text="AAF_Bot HTTP health check is OK.")
 
 async def main():
     global OWNER_ID, USER_CONNECTED, msg_queue
     msg_queue = asyncio.Queue()
-    
-    try:
-        await user_client.connect()
-        if await user_client.is_user_authorized():
-            USER_CONNECTED = True
-            me = await user_client.get_me()
-            OWNER_ID = me.id
-            print(f"✅ User Connected! Owner ID: {OWNER_ID}")
-            await auto_restore_from_cloud()
-        else:
-            print("❌ WARNING: SESSION String is invalid or empty in Render Environment Variables!")
-    except Exception as e:
-        print(f"❌ Session Connect Error: {e}")
-    
-    await bot_client.start(bot_token=BOT_TOKEN)
-    asyncio.create_task(queue_worker())
-    
+
     app = web.Application()
     app.router.add_get('/', web_handle)
+    app.router.add_get('/healthz', web_handle)
     runner = web.AppRunner(app)
     await runner.setup()
     port = int(os.environ.get("PORT", 8080))
     site = web.TCPSite(runner, '0.0.0.0', port)
     await site.start()
-    
+    print(f"HTTP health server is listening on port {port}")
+
+    try:
+        await user_client.connect()
+        if await user_client.is_user_authorized():
+            USER_CONNECTED = True
+            me = await user_client.get_me()
+            if OWNER_ID is None:
+                OWNER_ID = me.id
+                data["owner_id"] = OWNER_ID
+            print(f"✅ User Connected! Owner ID: {OWNER_ID}")
+            await auto_restore_from_cloud()
+            if data.get("owner_id") is None:
+                data["owner_id"] = OWNER_ID
+                await sync_to_cloud()
+        else:
+            print("❌ WARNING: SESSION String is invalid or empty in Render Environment Variables!")
+    except Exception as e:
+        print(f"❌ Session Connect Error: {e}")
+
+    await bot_client.start(bot_token=BOT_TOKEN)
+    asyncio.create_task(queue_worker())
+
     print("Zero-Touch Production Bot is Live!")
     await bot_client.run_until_disconnected()
 
