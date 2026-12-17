@@ -12,7 +12,7 @@ asyncio.set_event_loop(loop)
 
 from telethon import TelegramClient, events, Button
 from telethon.sessions import StringSession
-from telethon.errors import FloodWaitError
+from telethon.errors import FloodWaitError, MessageNotModifiedError
 
 # Server Environment Variables (.strip() removes accidental spaces!)
 API_ID = int(os.environ.get("API_ID", "0").strip())
@@ -65,7 +65,10 @@ def save_local():
 
 async def sync_to_cloud():
     data["updated_at"] = time.time()
-    save_local()
+    try:
+        save_local()
+    except Exception as e:
+        print(f"Local Config Save Error: {e}")
     if not USER_CONNECTED:
         return
     try:
@@ -139,20 +142,27 @@ async def auto_restore_from_cloud():
 
 # ---------------- ANTI-BAN QUEUE WORKER WITH FLOOD-RETRY ----------------
 async def send_with_retry(func, *args, **kwargs):
+    attempts = 0
     while True:
         try:
             return await func(*args, **kwargs)
         except FloodWaitError as e:
             print(f"FloodWait: Waiting {e.seconds}s before retrying...")
             await asyncio.sleep(e.seconds + 5)
+        except MessageNotModifiedError:
+            return None
         except Exception as ex:
             print(f"Send Error: {ex}")
-            return None
+            attempts += 1
+            if attempts >= 3:
+                return None
+            await asyncio.sleep(2 ** attempts)
 
 async def queue_worker():
     while True:
-        item_type, event, dest_list = await msg_queue.get()
+        item = await msg_queue.get()
         try:
+            item_type, event, dest_list = item
             if item_type == "single":
                 for dest in dest_list:
                     sent = await send_with_retry(user_client.send_message, int(dest), event.message)
@@ -185,32 +195,41 @@ def get_active_destinations(chat_id):
 # ---------------- 1. NEW SINGLE MESSAGE (Photo/Video/Text/Link) ----------------
 @user_client.on(events.NewMessage())
 async def handle_new_message(event):
-    if event.grouped_id:
-        return
-    dest_list = get_active_destinations(event.chat_id)
-    if dest_list and msg_queue:
-        await msg_queue.put(("single", event, dest_list))
+    try:
+        if event.grouped_id:
+            return
+        dest_list = get_active_destinations(event.chat_id)
+        if dest_list and msg_queue:
+            await msg_queue.put(("single", event, dest_list))
+    except Exception as e:
+        print(f"New Message Handler Error: {e}")
 
 # ---------------- 2. NEW ALBUM (Multiple Photos/Videos Together) ----------------
 @user_client.on(events.Album())
 async def handle_album(event):
-    dest_list = get_active_destinations(event.chat_id)
-    if dest_list and msg_queue:
-        await msg_queue.put(("album", event, dest_list))
+    try:
+        dest_list = get_active_destinations(event.chat_id)
+        if dest_list and msg_queue:
+            await msg_queue.put(("album", event, dest_list))
+    except Exception as e:
+        print(f"Album Handler Error: {e}")
 
 # ---------------- 3. LIVE MESSAGE EDIT SYNC (No Delete Sync) ----------------
 @user_client.on(events.MessageEdited())
 async def handle_edit_message(event):
-    targets = get_mappings(event.chat_id, event.message.id)
-    for dest_chat, dest_msg in targets:
-        await send_with_retry(
-            user_client.edit_message,
-            dest_chat,
-            dest_msg,
-            text=event.message.text,
-            file=event.message.media
-        )
-        await asyncio.sleep(1.5)
+    try:
+        targets = get_mappings(event.chat_id, event.message.id)
+        for dest_chat, dest_msg in targets:
+            await send_with_retry(
+                user_client.edit_message,
+                dest_chat,
+                dest_msg,
+                text=event.message.text,
+                file=event.message.media
+            )
+            await asyncio.sleep(1.5)
+    except Exception as e:
+        print(f"Edit Sync Handler Error: {e}")
 
 # ---------------- UI HELPER FUNCTIONS (Top 20 Buttons) ----------------
 async def refresh_top_20_chats():
@@ -299,19 +318,36 @@ def get_selection_menu(t_id, mode):
 @bot_client.on(events.NewMessage(pattern="/start"))
 async def start_cmd(event):
     global OWNER_ID
-    # Auto-bind Owner on first /start
-    if OWNER_ID is None:
-        OWNER_ID = event.sender_id
-        data["owner_id"] = OWNER_ID
-        await sync_to_cloud()
-        
-    if event.sender_id != OWNER_ID:
-        return await event.reply(f"⛔ Ye Private Bot hai! Sirf iska Owner (`{OWNER_ID}`) ise chala sakta hai.")
-    text, buttons = get_main_menu()
-    await event.reply(text, buttons=buttons)
+    try:
+        if OWNER_ID is None:
+            OWNER_ID = event.sender_id
+            data["owner_id"] = OWNER_ID
+            await sync_to_cloud()
 
-@bot_client.on(events.CallbackQuery())
-async def callback_handler(event):
+        if event.sender_id != OWNER_ID:
+            return await event.reply(f"⛔ Ye Private Bot hai! Sirf iska Owner (`{OWNER_ID}`) ise chala sakta hai.")
+        text, buttons = get_main_menu()
+        await event.reply(text, buttons=buttons)
+    except Exception as e:
+        print(f"Start Command Handler Error: {e}")
+        try:
+            await event.reply("The bot hit a temporary error. Please try again.")
+        except Exception as reply_error:
+            print(f"Start Command Error Reply Failed: {reply_error}")
+
+async def safe_callback_answer(event, message=None, alert=False):
+    try:
+        await event.answer(message, alert=alert)
+    except Exception as e:
+        print(f"Callback Answer Error: {e}")
+
+async def safe_callback_edit(event, text, buttons):
+    try:
+        await event.edit(text, buttons=buttons)
+    except MessageNotModifiedError:
+        await safe_callback_answer(event, "Already up to date.")
+
+async def handle_callback(event):
     global OWNER_ID
     if OWNER_ID is None:
         OWNER_ID = event.sender_id
@@ -322,7 +358,7 @@ async def callback_handler(event):
 
     if cmd == "main_menu":
         text, buttons = get_main_menu()
-        await event.edit(text, buttons=buttons)
+        await safe_callback_edit(event, text, buttons)
 
     elif cmd == "new_task":
         t_id = str(len(data["tasks"]) + 1)
@@ -337,20 +373,20 @@ async def callback_handler(event):
         await sync_to_cloud()
         await refresh_top_20_chats()
         text, buttons = get_task_menu(t_id)
-        await event.edit(text, buttons=buttons)
+        await safe_callback_edit(event, text, buttons)
 
     elif cmd.startswith("view_"):
         t_id = cmd.split("_")[1]
         if not cached_dialogs:
             await refresh_top_20_chats()
         text, buttons = get_task_menu(t_id)
-        await event.edit(text, buttons=buttons)
+        await safe_callback_edit(event, text, buttons)
 
     elif cmd.startswith("done_"):
         t_id = cmd.split("_")[1]
         await sync_to_cloud()
         text, buttons = get_task_menu(t_id)
-        await event.edit(text, buttons=buttons)
+        await safe_callback_edit(event, text, buttons)
 
     elif cmd.startswith("toggle_"):
         t_id = cmd.split("_")[1]
@@ -360,7 +396,7 @@ async def callback_handler(event):
         status_msg = "Task Chalu Ho Gaya! 🟢" if not curr else "Task Band Kar Diya Gaya! 🔴"
         await event.answer(status_msg, alert=True)
         text, buttons = get_task_menu(t_id)
-        await event.edit(text, buttons=buttons)
+        await safe_callback_edit(event, text, buttons)
 
     elif cmd.startswith("del_"):
         t_id = cmd.split("_")[1]
@@ -369,20 +405,20 @@ async def callback_handler(event):
             await sync_to_cloud()
         await event.answer("🗑️ Task Deleted!", alert=True)
         text, buttons = get_main_menu()
-        await event.edit(text, buttons=buttons)
+        await safe_callback_edit(event, text, buttons)
 
     elif cmd.startswith("sel_"):
         _, mode, t_id = cmd.split("_")
         await refresh_top_20_chats()
         text, buttons = get_selection_menu(t_id, mode)
-        await event.edit(text, buttons=buttons)
+        await safe_callback_edit(event, text, buttons)
 
     elif cmd.startswith("ref_"):
         _, mode, t_id = cmd.split("_")
         await refresh_top_20_chats()
         await event.answer("Top 20 Chats Refreshed! 🔄")
         text, buttons = get_selection_menu(t_id, mode)
-        await event.edit(text, buttons=buttons)
+        await safe_callback_edit(event, text, buttons)
 
     elif cmd.startswith("togchat_"):
         _, mode, t_id, idx_str = cmd.split("_")
@@ -396,49 +432,108 @@ async def callback_handler(event):
                 target_list.append(chat_id)
             await sync_to_cloud()
         text, buttons = get_selection_menu(t_id, mode)
-        await event.edit(text, buttons=buttons)
+        await safe_callback_edit(event, text, buttons)
+
+@bot_client.on(events.CallbackQuery())
+async def callback_handler(event):
+    try:
+        await handle_callback(event)
+    except Exception as e:
+        print(f"Callback Handler Error: {e}")
+        await safe_callback_answer(event, "The bot hit a temporary error. Please try again.", alert=True)
 
 # ---------------- 24/7 WEB SERVER ----------------
 async def web_handle(request):
-    return web.Response(text="AAF_Bot HTTP health check is OK.")
+    return web.Response(text="OK")
+
+async def connect_user_account():
+    global OWNER_ID, USER_CONNECTED
+    try:
+        if not user_client.is_connected():
+            await user_client.connect()
+        if not await user_client.is_user_authorized():
+            USER_CONNECTED = False
+            print("WARNING: SESSION String is invalid or empty in Render Environment Variables!")
+            return
+
+        USER_CONNECTED = True
+        me = await user_client.get_me()
+        if OWNER_ID is None:
+            OWNER_ID = me.id
+            data["owner_id"] = OWNER_ID
+        print(f"User Connected! Owner ID: {OWNER_ID}")
+        await auto_restore_from_cloud()
+        if data.get("owner_id") is None:
+            data["owner_id"] = OWNER_ID
+            await sync_to_cloud()
+    except Exception as e:
+        USER_CONNECTED = False
+        print(f"Session Connect Error: {e}")
+
+async def telegram_runtime():
+    retry_delay = 5
+    while True:
+        try:
+            await connect_user_account()
+            await bot_client.start(bot_token=BOT_TOKEN)
+            print("Zero-Touch Production Bot is Live!")
+            retry_delay = 5
+            await bot_client.run_until_disconnected()
+            print("Bot disconnected; reconnecting.")
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            print(f"Telegram Runtime Error: {e}")
+        finally:
+            try:
+                await bot_client.disconnect()
+            except Exception as e:
+                print(f"Bot Disconnect Error: {e}")
+        await asyncio.sleep(retry_delay)
+        retry_delay = min(retry_delay * 2, 60)
+
+async def supervise_background_task(task_factory, task_name):
+    while True:
+        try:
+            await task_factory()
+            print(f"{task_name} stopped unexpectedly; restarting.")
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            print(f"{task_name} crashed; restarting: {e}")
+        await asyncio.sleep(2)
 
 async def main():
-    global OWNER_ID, USER_CONNECTED, msg_queue
+    global msg_queue
     msg_queue = asyncio.Queue()
 
     app = web.Application()
     app.router.add_get('/', web_handle)
+    app.router.add_get('/health', web_handle)
     app.router.add_get('/healthz', web_handle)
     runner = web.AppRunner(app)
     await runner.setup()
-    port = int(os.environ.get("PORT", 8080))
+    port = int(os.environ.get("PORT", 10000))
     site = web.TCPSite(runner, '0.0.0.0', port)
     await site.start()
     print(f"HTTP health server is listening on port {port}")
 
+    queue_task = asyncio.create_task(
+        supervise_background_task(queue_worker, "Message queue worker"),
+        name="message-queue-worker",
+    )
+    telegram_task = asyncio.create_task(
+        supervise_background_task(telegram_runtime, "Telegram runtime"),
+        name="telegram-runtime",
+    )
     try:
-        await user_client.connect()
-        if await user_client.is_user_authorized():
-            USER_CONNECTED = True
-            me = await user_client.get_me()
-            if OWNER_ID is None:
-                OWNER_ID = me.id
-                data["owner_id"] = OWNER_ID
-            print(f"✅ User Connected! Owner ID: {OWNER_ID}")
-            await auto_restore_from_cloud()
-            if data.get("owner_id") is None:
-                data["owner_id"] = OWNER_ID
-                await sync_to_cloud()
-        else:
-            print("❌ WARNING: SESSION String is invalid or empty in Render Environment Variables!")
-    except Exception as e:
-        print(f"❌ Session Connect Error: {e}")
-
-    await bot_client.start(bot_token=BOT_TOKEN)
-    asyncio.create_task(queue_worker())
-
-    print("Zero-Touch Production Bot is Live!")
-    await bot_client.run_until_disconnected()
+        await asyncio.gather(queue_task, telegram_task)
+    finally:
+        queue_task.cancel()
+        telegram_task.cancel()
+        await asyncio.gather(queue_task, telegram_task, return_exceptions=True)
+        await runner.cleanup()
+        await user_client.disconnect()
 
 if __name__ == '__main__':
     loop.run_until_complete(main())
