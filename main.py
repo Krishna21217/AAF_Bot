@@ -15,13 +15,19 @@ from telethon.sessions import StringSession
 from telethon.errors import FloodWaitError, MessageNotModifiedError
 
 # Server Environment Variables (.strip() removes accidental spaces!)
-API_ID = int(os.environ.get("API_ID", "0").strip())
+try:
+    API_ID = int(os.environ.get("API_ID", "0").strip() or "0")
+except ValueError:
+    API_ID = 0
 API_HASH = os.environ.get("API_HASH", "").strip()
 SESSION = os.environ.get("SESSION", "").strip()
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 
-user_client = TelegramClient(StringSession(SESSION), API_ID, API_HASH, loop=loop)
-bot_client = TelegramClient('bot_session', API_ID, API_HASH, loop=loop)
+TELEGRAM_CONFIGURED = API_ID > 0 and bool(API_HASH and SESSION and BOT_TOKEN)
+client_api_id = API_ID if API_ID > 0 else 1
+client_api_hash = API_HASH or ("0" * 32)
+user_client = TelegramClient(StringSession(SESSION), client_api_id, client_api_hash, loop=loop)
+bot_client = TelegramClient('bot_session', client_api_id, client_api_hash, loop=loop)
 
 CONFIG_FILE = "tasks_config.json"
 DB_FILE = "msg_map.db"
@@ -474,6 +480,18 @@ async def telegram_runtime():
     retry_delay = 5
     while True:
         try:
+            if not TELEGRAM_CONFIGURED:
+                missing = [
+                    name for name, value in (
+                        ("API_ID", API_ID > 0),
+                        ("API_HASH", bool(API_HASH)),
+                        ("SESSION", bool(SESSION)),
+                        ("BOT_TOKEN", bool(BOT_TOKEN)),
+                    ) if not value
+                ]
+                print(f"Telegram runtime disabled: configure valid Render variables: {', '.join(missing)}")
+                await asyncio.sleep(60)
+                continue
             await connect_user_account()
             await bot_client.start(bot_token=BOT_TOKEN)
             print("Zero-Touch Production Bot is Live!")
